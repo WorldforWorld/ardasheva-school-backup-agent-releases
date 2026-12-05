@@ -1,0 +1,71 @@
+# Template installed by release:setup in the public installers repository.
+name: Публикация подписанного установщика
+on:
+  push:
+    branches: [main]
+    paths: [release-request.json]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish-windows
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'WorldforWorld/ardasheva-school-backup-agent-releases'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Проверить заявку
+        id: request
+        shell: pwsh
+        run: |
+          $request = Get-Content release-request.json -Raw | ConvertFrom-Json
+          if ($request.version -notmatch '^\d+\.\d+\.\d+$' -or $request.sourceSha -notmatch '^[a-f0-9]{40}$') { throw 'Некорректная заявка' }
+          "sha=$($request.sourceSha)" >> $env:GITHUB_OUTPUT
+      - name: Получить проверенную версию закрытых исходников
+        uses: actions/checkout@v4
+        with:
+          repository: WorldforWorld/ardasheva-school-backup-agent
+          ref: ${{ steps.request.outputs.sha }}
+          path: source
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SOURCE_READ_SSH_KEY }}
+          persist-credentials: false
+      - name: Проверить принадлежность основной ветке
+        shell: pwsh
+        run: |
+          $request = Get-Content release-request.json -Raw | ConvertFrom-Json
+          $package = Get-Content source/package.json -Raw | ConvertFrom-Json
+          if ($package.version -ne $request.version) { throw 'Версия не соответствует заявке' }
+          git -C source merge-base --is-ancestor $request.sourceSha origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Коммит отсутствует в основной ветке' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Собрать и проверить установку без публикации исходников и журналов сборки
+        working-directory: source
+        shell: pwsh
+        run: |
+          $buildLog = Join-Path $env:RUNNER_TEMP 'private-build.log'
+          foreach ($arguments in @(@('ci'), @('audit', '--omit=dev'), @('test'), @('run', 'dist'), @('run', 'test:installer'))) {
+            & npm @arguments >> $buildLog 2>&1
+            if ($LASTEXITCODE -ne 0) { throw 'Сборка или проверка установки не прошла. Подробные проверки доступны в закрытом репозитории.' }
+          }
+        env:
+          UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.UPDATE_SIGNING_PUBLIC_KEY }}
+          BACKUP_AGENT_RELEASE_REPO: ardasheva-school-backup-agent-releases
+      - name: Подписать проверенные файлы
+        working-directory: source
+        run: node scripts/sign-release.mjs
+        env:
+          UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
+      - name: Опубликовать только установщик и метаданные обновления
+        working-directory: source
+        run: node scripts/publish-release.mjs --publish
+        env:
+          GH_TOKEN: ${{ github.token }}
